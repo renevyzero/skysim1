@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>SkySim quadcopter simulator</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,user-scalable=no">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<style>
+html,body,#c{margin:0;height:100%;overflow:hidden;background:#8fc7ee}
+#c canvas{display:block}
+body{font:14px system-ui,sans-serif;color:#fff;touch-action:none;user-select:none;-webkit-user-select:none}
+.o{position:fixed;text-shadow:0 0 3px #000,0 1px 2px #000;font:700 16px ui-monospace,monospace;white-space:pre;pointer-events:none}
+#l{left:12px;top:56px}#r{right:12px;top:56px;text-align:right}
+#msg{left:0;right:0;top:30%;text-align:center;font-size:20px;color:#ffe14d}
+#x{left:50%;top:50%;transform:translate(-50%,-50%);width:90px;height:2px;background:#fff9}
+#bar{position:fixed;top:env(safe-area-inset-top,0);left:0;right:0;display:flex;gap:6px;justify-content:center;padding:6px;flex-wrap:wrap}
+button,select,input{font:600 13px system-ui;background:#0b2533e6;color:#fff;border:1px solid #6fd3ff;border-radius:4px;padding:8px}
+.s{position:fixed;bottom:calc(20px + env(safe-area-inset-bottom,0px));width:130px;height:130px;border-radius:50%;border:2px solid #fff8;background:#0003}
+.s i{position:absolute;left:45px;top:45px;width:40px;height:40px;border-radius:50%;background:#fffc}
+#s0{left:24px}#s1{right:24px}
+#map{position:fixed;left:50%;transform:translateX(-50%);bottom:8px;width:150px;height:150px;background:#06131ccc;border:1px solid #6fd3ff}
+#start{position:fixed;inset:0;background:#06131c;display:flex;flex-direction:column;gap:12px;justify-content:center;align-items:center;padding:20px;z-index:9}
+#start input{width:min(320px,85vw)}
+@media(max-width:600px){#map{bottom:170px;width:120px;height:120px}}
+</style></head><body>
+<div id="c"></div><div id="x" class="o"></div><div id="l" class="o"></div><div id="r" class="o"></div><div id="msg" class="o"></div>
+<div id="bar"><button id="arm">Arm</button><select id="mode"><option>Loiter</option><option>Alt hold</option><option>Stabilize</option><option>Auto</option><option>Return home</option></select><button id="cam">Camera</button><button id="clr">Clear waypoints</button><button id="rst">Reset</button></div>
+<div id="s0" class="s"><i></i></div><div id="s1" class="s"><i></i></div>
+<canvas id="map" width="300" height="300"></canvas>
+<div id="start"><h2>SkySim</h2>
+<p>A quadcopter practice field.</p>
+<button id="go">Start flying</button><small>Turn your phone sideways.</small></div>
+<script>
+const fail=m=>{const d=document.createElement('div');d.style.cssText='position:fixed;left:8px;right:8px;top:40%;z-index:99;background:#700;padding:12px';d.textContent='Error: '+m;document.body.appendChild(d)};
+onerror=m=>fail(m);
+if(!window.THREE)fail('The 3D library did not load. Check your connection and reload.');
+const $=id=>document.getElementById(id),T3=window.THREE,G=9.81,clamp=(v,a,b)=>Math.max(a,Math.min(b,v)),D=Math.PI/180;
+let ren,scene,view,drone,marks,obs=[],s,wps=[],wi=0,fpv=false,msg='',last;
+const stick=[{x:0,y:0},{x:0,y:0}],keys={},wind={x:2,y:1};
+
+stick.forEach((v,n)=>{const el=$('s'+n),k=el.firstChild;let id=null;
+ const draw=()=>k.style.transform=`translate(${v.x*45}px,${-v.y*45}px)`;v.draw=draw;
+ const move=e=>{if(e.pointerId!==id)return;const b=el.getBoundingClientRect();v.x=clamp((e.clientX-b.left-65)/50,-1,1);v.y=clamp(-(e.clientY-b.top-65)/50,-1,1);draw()};
+ el.onpointerdown=e=>{id=e.pointerId;el.setPointerCapture(id);move(e)};el.onpointermove=move;
+ el.onpointerup=el.onpointercancel=()=>{id=null;v.x=0;if(!(n==0&&$('mode').value=='Stabilize'))v.y=0;draw()}});
+onkeydown=e=>{keys[e.code]=1;if(e.code.startsWith('Arrow'))e.preventDefault()};onkeyup=e=>keys[e.code]=0;
+
+function reset(){s={x:0,y:0,h:s?s.home:0,home:s?s.home:0,vx:0,vy:0,vz:0,psi:0,th:0,ph:0,T:0,armed:false,batt:100,ground:true,thr:0};wi=0;msg=''}
+
+function inputs(){let lx=stick[0].x,ly=stick[0].y,rx=stick[1].x,ry=stick[1].y;
+ const k=(a,b)=>(keys[a]||0)-(keys[b]||0);
+ lx+=k('KeyD','KeyA');ly+=k('KeyW','KeyS');rx+=k('ArrowRight','ArrowLeft');ry+=k('ArrowUp','ArrowDown');
+ const p=navigator.getGamepads&&[...navigator.getGamepads()].find(Boolean);
+ if(p){const d=v=>Math.abs(v||0)<.08?0:v;lx+=d(p.axes[0]);ly-=d(p.axes[1]);rx+=d(p.axes[2]);ry-=d(p.axes[3])}
+ return[lx,ly,rx,ry].map(v=>clamp(v,-1,1))}
+
+function step(dt){
+ const gh=0;
+ if(s.armed&&obs.some(o=>Math.abs(s.x-o.x)<o.r&&Math.abs(s.y-o.y)<o.r&&s.h<o.h)){s.armed=false;s.vx=s.vy=0;msg='Crashed. Tap Reset.'}
+ let[lx,ly,rx,ry]=inputs(),mode=$('mode').value,vt=null,vzc=ly*4;
+ if(mode=='Auto'||mode=='Return home'){
+  const auto=mode=='Auto'&&wi<wps.length,t=auto?wps[wi]:{x:0,y:0},dx=t.x-s.x,dy=t.y-s.y,d=Math.hypot(dx,dy);
+  const v=Math.min(10,d*.5)/(d||1);vt={x:dx*v,y:dy*v};
+  let alt=s.home+(auto?30:40);
+  if(!auto&&d<2)alt=gh-2;
+  vzc=clamp(alt-s.h,-2,4);
+  if(!auto&&d>3&&s.h<s.home+25)vt={x:0,y:0};
+  if(auto&&d<3)wi++;
+  if(mode=='Auto'&&wi>=wps.length)$('mode').value='Return home';
+  lx=0;
+ }else if(mode=='Loiter'){
+  const f=ry*12,r=rx*12;vt={x:f*Math.sin(s.psi)+r*Math.cos(s.psi),y:f*Math.cos(s.psi)-r*Math.sin(s.psi)}}
+ let th=ry*35*D,ph=rx*35*D;
+ if(vt){const ax=1.5*(vt.x-s.vx),ay=1.5*(vt.y-s.vy);
+  th=clamp(Math.atan((ax*Math.sin(s.psi)+ay*Math.cos(s.psi))/G),-.52,.52);
+  ph=clamp(Math.atan((ax*Math.cos(s.psi)-ay*Math.sin(s.psi))/G),-.52,.52)}
+ if(!s.armed||s.ground){th=0;ph=0}
+ const a=1-Math.exp(-dt/.15);s.th+=(th-s.th)*a;s.ph+=(ph-s.ph)*a;
+ if(s.armed&&!s.ground)s.psi=(s.psi+lx*100*D*dt+2*Math.PI)%(2*Math.PI);
+ let T=0;
+ if(s.armed&&s.batt>0)T=mode=='Stabilize'?Math.max(0,ly)*2*G:clamp((G+3*(vzc-s.vz))/(Math.cos(s.th)*Math.cos(s.ph)),0,2*G);
+ s.T+=(T-s.T)*(1-Math.exp(-dt/.08));
+ const f=s.T*Math.sin(s.th)*Math.cos(s.ph),r=s.T*Math.sin(s.ph),up=s.T*Math.cos(s.th)*Math.cos(s.ph);
+ const gust=1+.4*Math.sin(performance.now()/1700),ux=s.vx-wind.x*gust,uy=s.vy-wind.y*gust,u=Math.hypot(ux,uy,s.vz),kd=.025;
+ s.vx+=(f*Math.sin(s.psi)+r*Math.cos(s.psi)-kd*u*ux)*dt;
+ s.vy+=(f*Math.cos(s.psi)-r*Math.sin(s.psi)-kd*u*uy)*dt;
+ s.vz+=(up-G-kd*u*s.vz)*dt;
+ s.x+=s.vx*dt;s.y+=s.vy*dt;s.h+=s.vz*dt;
+ if(s.armed)s.batt=Math.max(0,s.batt-dt*(.02+.09*Math.pow(s.T/G,1.5)));
+ if(s.h<=gh){
+  if(!s.ground&&(s.vz<-4||Math.hypot(s.vx,s.vy)>5)){s.armed=false;msg='Crashed. Tap Reset.'}
+  if(!s.ground&&mode=='Return home'){s.armed=false;msg='Landed at home'}
+  s.h=gh;s.vz=Math.max(0,s.vz);s.vx=s.vy=0;s.ground=true}
+ else if(s.h>gh+.1)s.ground=false;
+}
+
+function render(){
+ drone.position.set(s.x,s.h+.25,-s.y);drone.rotation.set(-s.th,-s.psi,-s.ph,'YXZ');drone.visible=!fpv;
+ if(s.armed)drone.children.slice(3).forEach(p=>p.rotation.y+=.9);
+ const back=fpv?0:5;view.position.set(s.x-back*Math.sin(s.psi),s.h+(fpv?.4:1.8),-s.y+back*Math.cos(s.psi));
+ view.rotation.set(fpv?-s.th:-.25,-s.psi,fpv?-s.ph:0,'YXZ');
+ marks.forEach((m,i)=>{m.visible=i<wps.length;if(m.visible)m.position.set(wps[i].x,30,-wps[i].y)});
+ ren.render(scene,view);
+ const spd=Math.hypot(s.vx,s.vy),volt=(19.8+s.batt*.054-s.T*.04).toFixed(1);
+ $('l').textContent=`${s.armed?'ARMED':'DISARMED'}\nSPD ${spd.toFixed(1)} m/s\nHDG ${Math.round(s.psi/D)%360}°\nHOME ${Math.round(Math.hypot(s.x,s.y))} m`;
+ $('r').textContent=`${volt} V\n${Math.round(s.batt)} %\nALT ${(s.h-s.home).toFixed(1)} m\nV/S ${s.vz.toFixed(1)}`;
+ $('msg').textContent=msg||(s.batt<20?'Low battery':'');$('arm').textContent=s.armed?'Disarm':'Arm';
+ const g=$('map').getContext('2d'),P=p=>[150+p.x*.3,150-p.y*.3];
+ g.clearRect(0,0,300,300);g.strokeStyle=g.fillStyle='#ffe14d';g.lineWidth=2;g.font='20px system-ui';
+ g.beginPath();g.moveTo(150,150);wps.forEach(w=>g.lineTo(...P(w)));g.stroke();
+ wps.forEach((w,i)=>g.fillText(i+1,...P(w)));g.fillText('H',143,157);
+ g.save();g.translate(...P(s));g.rotate(s.psi);g.fillStyle='#ff4d4d';g.beginPath();g.moveTo(0,-12);g.lineTo(8,9);g.lineTo(-8,9);g.fill();g.restore();
+ g.fillStyle='#fff';g.fillText('Tap: waypoint',8,292);
+}
+
+function add(g,color,x,y,z,parent){const m=new T3.Mesh(g,new T3.MeshLambertMaterial({color}));m.position.set(x,y,z);(parent||scene).add(m);return m}
+function build(){
+ ren=new T3.WebGLRenderer({antialias:true});ren.setPixelRatio(Math.min(devicePixelRatio,1.5));$('c').appendChild(ren.domElement);
+ scene=new T3.Scene();scene.background=new T3.Color(0x8fc7ee);scene.fog=new T3.Fog(0x8fc7ee,120,600);
+ view=new T3.PerspectiveCamera(75,1,.1,1500);
+ onresize=()=>{ren.setSize(innerWidth,innerHeight);view.aspect=innerWidth/innerHeight;view.updateProjectionMatrix()};onresize();
+ scene.add(new T3.HemisphereLight(0xffffff,0x446633,1.1));
+ add(new T3.PlaneGeometry(3000,3000),0x5d8f45,0,0,0).rotation.x=-Math.PI/2;
+ const grid=new T3.GridHelper(1000,100,0x3f6b30,0x3f6b30);grid.position.y=.02;scene.add(grid);
+ add(new T3.CylinderGeometry(2,2,.05,24),0x333b44,0,.05,0);
+ for(let i=0;i<160;i++){const a=i*2.4,d=20+i*1.8,x=Math.cos(a)*d,y=Math.sin(a)*d,tall=i%5==0,h=tall?8+i%17:5,r=tall?3:1.5;
+  obs.push({x,y,r,h});
+  if(tall)add(new T3.BoxGeometry(6,h,6),[0xd9d2c3,0xb5654a,0x7d8ea3][i%3],x,h/2,-y);
+  else add(new T3.ConeGeometry(1.8,h,8),0x1f5c2e,x,h/2,-y)}
+ drone=new T3.Group();scene.add(drone);
+ add(new T3.BoxGeometry(.35,.15,.5),0x222a33,0,0,0,drone);add(new T3.BoxGeometry(1.4,.06,.08),0xff7a1a,0,0,0,drone).rotation.y=Math.PI/4;add(new T3.BoxGeometry(1.4,.06,.08),0xff7a1a,0,0,0,drone).rotation.y=-Math.PI/4;
+ for(const x of[-.5,.5])for(const z of[-.5,.5])add(new T3.BoxGeometry(.6,.02,.06),z<0?0xff3333:0xffffff,x,.08,z,drone);
+ marks=Array.from({length:12},()=>add(new T3.SphereGeometry(1.2,12,8),0xffe14d,0,30,0));
+}
+$('go').onclick=()=>{
+ build();reset();$('start').remove();
+ const loop=n=>{const dt=Math.max(0,Math.min(.05,(n-(last||n))/1000));last=n;for(let i=0;i<4;i++)step(dt/4);render();requestAnimationFrame(loop)};
+ requestAnimationFrame(loop);
+};
+$('arm').onclick=()=>{if(!s.ground){msg='Land before disarming';return}s.armed=!s.armed;msg='';if(s.armed&&['Auto','Return home'].includes($('mode').value)&&!wps.length)$('mode').value='Loiter'};
+$('mode').onchange=()=>{wi=0;msg='';stick[0].y=0;stick[0].draw();$('mode').blur()};
+$('cam').onclick=()=>fpv=!fpv;
+$('clr').onclick=()=>{wps=[];wi=0};
+$('rst').onclick=()=>{s=null;reset()};
+$('map').onpointerdown=e=>{const b=e.target.getBoundingClientRect();wps.push({x:((e.clientX-b.left)/b.width*300-150)/.3,y:-((e.clientY-b.top)/b.height*300-150)/.3})};
+</script></body></html>
